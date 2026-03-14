@@ -1,3 +1,5 @@
+#where the viewers attention goes
+
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -9,6 +11,7 @@ from PIL import Image
 import torchvision.transforms as transforms
 from pillow_heif import register_heif_opener
 from deepgaze_pytorch import DeepGazeIIE
+from PIL import Image
 import cv2
 import matplotlib.pyplot as plt
 
@@ -53,10 +56,7 @@ def saliency_score(image):
 # SHOW HEATMAP FUNCTION
 # -----------------------
 def show_saliency(image_path, saliency_map):
-    from PIL import Image
-    import numpy as np
-    import cv2
-    import matplotlib.pyplot as plt
+ 
 
     # --- Load image with PIL (works for JPG & HEIC)
     img = Image.open(image_path).convert("RGB")
@@ -81,7 +81,7 @@ def show_saliency(image_path, saliency_map):
     plt.imshow(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB))
     plt.axis("off")
     output_dir = Path("data/saliency")
-    output_dir.mkdir(parents=True, exist_ok=True)  # parents=True ensures all intermediate folders are created
+    output_dir.mkdir(parents=True, exist_ok=True)  
 
     # Build output path
     output_path = output_dir / f"saliency_{image_path.stem}.png"
