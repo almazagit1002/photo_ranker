@@ -1,104 +1,83 @@
-
-# Aesthetic models try to predict how visually pleasing an image is.
-
-# They are trained on datasets where humans rated images 1–10 for beauty/quality.
-
-# Typical things they learn:
-
-# composition
-
-# lighting
-
-# symmetry
-
-# color harmony
-
-# depth of field
-
-# subject separation
-
-# professional look
-
-
 import torch
-import numpy as np
+import clip
+import torch.nn as nn
 from PIL import Image
 from pathlib import Path
+from insightface.app import FaceAnalysis
+import numpy as np
 from pillow_heif import register_heif_opener
-from aesthetics_predictor import AestheticsPredictorV1
-from transformers import CLIPProcessor
 
-# -----------------------
-# ENABLE HEIC SUPPORT
-# -----------------------
 register_heif_opener()
 
-# -----------------------
-# PATHS
-# -----------------------
+# --- CONFIG ---
 PHOTO_DIR = Path("data/photos")
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print("Using device:", device)
+WEIGHTS_PATH = "models/aesthetic.pth"
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# -----------------------
-# LOAD HUGGING FACE AESTHETIC MODEL
-# -----------------------
-MODEL_ID = "shunk031/aesthetics-predictor-v1-vit-large-patch14"
+# --- LAION MLP ARCHITECTURE ---
+class AestheticMLP(nn.Module):
+    def __init__(self, input_size):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(input_size, 1024), nn.Dropout(0.2),
+            nn.Linear(1024, 128), nn.Dropout(0.2),
+            nn.Linear(128, 64), nn.Dropout(0.1),
+            nn.Linear(64, 16), nn.Linear(16, 1)
+        )
+    def forward(self, x): return self.layers(x)
 
-predictor = AestheticsPredictorV1.from_pretrained(MODEL_ID).to(device)
-processor = CLIPProcessor.from_pretrained(MODEL_ID)
+# --- INITIALIZE MODELS ---
+# 1. InsightFace (For Face Quality)
+app = FaceAnalysis(name='buffalo_l', allowed_modules=['detection'])
+app.prepare(ctx_id=0 if torch.cuda.is_available() else -1, det_size=(640, 640))
 
-predictor.eval()
+# 2. CLIP + Aesthetic (For Engagement/Vibe)
+clip_model, clip_preprocess = clip.load("ViT-L/14", device=DEVICE)
+aesthetic_net = AestheticMLP(768).to(DEVICE)
+aesthetic_net.load_state_dict(torch.load(WEIGHTS_PATH, map_location=DEVICE))
+aesthetic_net.eval()
 
-# -----------------------
-# LOAD IMAGES
-# -----------------------
-def load_images(directory: Path):
-    images = []
+# --- SCORING LOGIC ---
+def get_scores(path: Path):
+    try:
+        pil_img = Image.open(path).convert("RGB")
+        
+        # A. Aesthetic Score (1-10)
+        img_input = clip_preprocess(pil_img).unsqueeze(0).to(DEVICE)
+        with torch.no_grad():
+            image_features = clip_model.encode_image(img_input)
+            image_features /= image_features.norm(dim=-1, keepdim=True)
+            vibe_score = aesthetic_net(image_features.float()).item()
 
-    for file in directory.iterdir():
-        if file.suffix.lower() in [".jpg", ".jpeg", ".heic"]:
-            try:
-                img = Image.open(file).convert("RGB")
-                images.append((file, img))
-            except Exception as e:
-                print(f"Skipping {file}: {e}")
-    return images
+        # B. Face Score (0-1)
+        img_np = np.array(pil_img)
+        faces = app.get(img_np)
+        face_conf = max([f.det_score for f in faces]) if faces else 0.0
 
-# -----------------------
-# AESTHETIC SCORE FUNCTION
-# -----------------------
-def aesthetic_score(image: Image.Image):
-    # preprocess image for CLIP-based aesthetic model
-    inputs = processor(images=image, return_tensors="pt").to(device)
+        # C. Combined Engagement Score
+        # We weight the 'Vibe' heavily but reward photos with clear faces
+        final_score = (vibe_score * 0.7) + (face_conf * 3.0) 
+        
+        return final_score, vibe_score, face_conf
+    except Exception as e:
+        print(f"Error processing {path.name}: {e}")
+        return 0, 0, 0
 
-    with torch.no_grad():
-        outputs = predictor(**inputs)
-        score = outputs.logits.item()  # scalar score
-
-    return score
-
-# -----------------------
-# PROCESS PHOTOS
-# -----------------------
-def process_photos():
-    images = load_images(PHOTO_DIR)
+def process():
     results = []
+    for file in PHOTO_DIR.glob("*"):
+        if file.suffix.lower() in [".jpg", ".jpeg", ".heic"]:
+            score, vibe, face = get_scores(file)
+            results.append((file.name, score, vibe, face))
+            print(f"Processed {file.name}: {score:.2f}")
 
-    for path, image in images:
-        score = aesthetic_score(image)
-        results.append((path.name, score))
-        print(f"{path.name} -> {score:.2f}")
-
-    # sort by score descending
+    # Sort by Final Engagement Score
     results.sort(key=lambda x: x[1], reverse=True)
 
-    print("\nTop aesthetic photos:")
-    for r in results[:10]:
-        print(r)
+    print("\n--- TOP ENGAGING PHOTOS ---")
+    print(f"{'Filename':<20} | {'Total':<8} | {'Vibe':<8} | {'Face':<8}")
+    for name, total, v, f in results[:10]:
+        print(f"{name[:20]:<20} | {total:<8.2f} | {v:<8.2f} | {f:<8.2f}")
 
-# -----------------------
-# RUN SCRIPT
-# -----------------------
 if __name__ == "__main__":
-    process_photos()
+    process()

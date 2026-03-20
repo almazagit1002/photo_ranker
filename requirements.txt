@@ -10,3 +10,11 @@ tqdm
 scikit-learn
 simple-aesthetics-predictor
 transformers
+insightface
+onnxruntime-gpu
+opencv-python-headless
+pandas
+faiss-cpu
+hdbscan
+pyyaml
+pydantic 

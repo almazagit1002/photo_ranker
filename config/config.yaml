@@ -1,0 +1,12 @@
+paths:
+  photo_dir: data/photos
+
+clustering:
+  similarity_threshold: 0.85
+
+scoring:
+  weights:
+    aesthetic: 0.5
+    saliency: 0.2
+    confidence: 0.2
+    sharpness: 0.1
