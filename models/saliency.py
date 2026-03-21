@@ -1,131 +1,131 @@
-#where the viewers attention goes
-
 import warnings
-warnings.filterwarnings("ignore")
 
-import os
 import torch
 import numpy as np
 from pathlib import Path
-from PIL import Image
-import torchvision.transforms as transforms
-from pillow_heif import register_heif_opener
 from deepgaze_pytorch import DeepGazeIIE
-from PIL import Image
-import cv2
-import matplotlib.pyplot as plt
+from pillow_heif import register_heif_opener
 
-# enable HEIC support
+from utils.file_loader import load_image_files
+from utils.image_utils import load_and_resize_image
+from utils.config_loader import load_config
+from utils.logger import get_logger
+
+
+warnings.filterwarnings(
+    "ignore",
+    message="Arguments other than a weight enum"
+)
 register_heif_opener()
 
-PHOTO_DIR = Path("data/photos")
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# -----------------------
-# LOAD MODEL
-# -----------------------
-model = DeepGazeIIE(pretrained=True).to(device)
-model.eval()
+class SaliencyScorer:
+    def __init__(self, config_path: str = "config/config.yaml"):
+        self.logger = get_logger(self.__class__.__name__)
 
-# -----------------------
-# IMAGE TRANSFORM
-# -----------------------
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor()
-])
+        try:
+            # --- Load config ---
+            self.config = load_config(config_path)
 
-# -----------------------
-# SALIENCY FUNCTION
-# -----------------------
-def saliency_score(image):
-    img_tensor = transform(image).unsqueeze(0).to(device)
-    centerbias = torch.zeros((1, 224, 224)).to(device)
+            self.photo_dir = Path(self.config.paths.photo_dir)
+            self.device = getattr(self.config.model, "device", None) or (
+                "cuda" if torch.cuda.is_available() else "cpu"
+            )
 
-    with torch.no_grad():
-        log_density = model(img_tensor, centerbias)
+            # --- Initialize model ---
+            self._init_model()
 
-    saliency_map = torch.exp(log_density).cpu().numpy()[0]
-    saliency_map = saliency_map / saliency_map.max()
+        except Exception as e:
+            self.logger.error(f"Failed to initialize SaliencyScorer: {e}")
+            raise
 
-    # use mean as default score
-    score = saliency_map.mean()
-    return score, saliency_map
+    # --- MODEL INIT ---
+    def _init_model(self):
+        try:
+            self.logger.info("Initializing DeepGaze model...")
 
-# -----------------------
-# SHOW HEATMAP FUNCTION
-# -----------------------
-def show_saliency(image_path, saliency_map):
- 
+            self.model = DeepGazeIIE(pretrained=True).to(self.device)
+            self.model.eval()
 
-    # --- Load image with PIL (works for JPG & HEIC)
-    img = Image.open(image_path).convert("RGB")
-    img = img.resize((224, 224))
-    img = np.array(img)
-    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            self.logger.info("Saliency model initialized successfully.")
 
-    # --- Ensure saliency_map is 2D
-    if saliency_map.ndim > 2:
-        saliency_map = saliency_map.squeeze()
-    
-    # --- Convert to 8-bit single channel
-    saliency_uint8 = (saliency_map * 255).astype(np.uint8)
+        except Exception as e:
+            self.logger.error(f"Error initializing saliency model: {e}")
+            raise
 
-    # --- Apply heatmap
-    heatmap = cv2.applyColorMap(saliency_uint8, cv2.COLORMAP_JET)
+    # --- CORE SALIENCY FUNCTION ---
+    def compute_saliency(self, image):
+        try:
+            # Resize to model input
+            image = image.resize((224, 224))
 
-    # --- Overlay heatmap on original image
-    overlay = cv2.addWeighted(img, 0.6, heatmap, 0.4, 0)
+            img_tensor = (
+                torch.from_numpy(np.array(image))
+                .permute(2, 0, 1)
+                .float() / 255.0
+            ).unsqueeze(0).to(self.device)
 
-    # --- Display
-    plt.imshow(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB))
-    plt.axis("off")
-    output_dir = Path("data/saliency")
-    output_dir.mkdir(parents=True, exist_ok=True)  
+            centerbias = torch.zeros((1, 224, 224)).to(self.device)
 
-    # Build output path
-    output_path = output_dir / f"saliency_{image_path.stem}.png"
+            with torch.no_grad():
+                log_density = self.model(img_tensor, centerbias)
 
-    # Save figure
-    plt.savefig(output_path)
-    plt.close()
-# -----------------------
-# LOAD IMAGES
-# -----------------------
-def load_images(directory: Path):
-    images = []
-    for file in directory.iterdir():
-        if file.suffix.lower() in [".jpg", ".jpeg", ".heic"]:
-            try:
-                img = Image.open(file).convert("RGB")
-                images.append((file, img))  # store Path object
-            except Exception as e:
-                print(f"Skipping {file.name}: {e}")
-    return images
+            saliency_map = torch.exp(log_density).cpu().numpy()[0]
+            saliency_map = saliency_map / saliency_map.max()
 
-# -----------------------
-# PROCESS PHOTOS
-# -----------------------
-def process_photos():
-    images = load_images(PHOTO_DIR)
-    results = []
+            score = saliency_map.mean()
 
-    for file_path, image in images:
-        score, saliency_map = saliency_score(image)
-        results.append((file_path.name, score))
-        print(f"{file_path.name} -> {score:.4f}")
+            return score, saliency_map
 
-        # show heatmap for each photo
-        show_saliency(file_path, saliency_map)
+        except Exception as e:
+            self.logger.error(f"Error computing saliency: {e}")
+            return None, None
 
-    results.sort(key=lambda x: x[1], reverse=True)
 
-    print("\nTop photos:")
-    for r in results[:10]:
-        print(r)
+    def score_image(self, path: Path):
 
-# -----------------------
-# MAIN
-# -----------------------
-if __name__ == "__main__":
-    process_photos()
+        
+        try:
+            image = load_and_resize_image(path, max_dim=1024)
+
+            if image is None:
+                return None
+
+            score, _ = self.compute_saliency(image)
+
+            self.logger.info(f"{path.name} -> saliency: {score:.4f}")
+            return score
+
+        except Exception as e:
+            self.logger.error(f"Error scoring image {path.name}: {e}")
+            return None
+
+
+    def run(self):
+        try:
+            self.logger.info(f"Loading images from {self.photo_dir}...")
+            files = load_image_files(self.photo_dir)
+
+            if not files:
+                self.logger.warning("No images found.")
+                return []
+
+            results = []
+
+            for file in files:
+                score = self.score_image(file)
+
+                if score is not None:
+                    results.append((file.name, score))
+
+            results.sort(key=lambda x: x[1], reverse=True)
+
+            self.logger.info("\nTop saliency photos:")
+            for name, score in results[:10]:
+                self.logger.info(f"{name} -> {score:.4f}")
+
+            return results
+
+        except Exception as e:
+            self.logger.error(f"Unexpected error during saliency run: {e}")
+            return []

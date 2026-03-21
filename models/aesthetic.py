@@ -1,83 +1,134 @@
+import warnings
 import torch
-import clip
-import torch.nn as nn
-from PIL import Image
-from pathlib import Path
-from insightface.app import FaceAnalysis
 import numpy as np
+from pathlib import Path
+from PIL import Image
 from pillow_heif import register_heif_opener
+from transformers import CLIPProcessor
+from aesthetics_predictor import AestheticsPredictorV1
 
+from utils.config_loader import load_config
+from utils.logger import get_logger
+from utils.image_utils import load_and_resize_image
+
+warnings.filterwarnings("ignore")
 register_heif_opener()
 
-# --- CONFIG ---
-PHOTO_DIR = Path("data/photos")
-WEIGHTS_PATH = "models/aesthetic.pth"
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# --- LAION MLP ARCHITECTURE ---
-class AestheticMLP(nn.Module):
-    def __init__(self, input_size):
-        super().__init__()
-        self.layers = nn.Sequential(
-            nn.Linear(input_size, 1024), nn.Dropout(0.2),
-            nn.Linear(1024, 128), nn.Dropout(0.2),
-            nn.Linear(128, 64), nn.Dropout(0.1),
-            nn.Linear(64, 16), nn.Linear(16, 1)
-        )
-    def forward(self, x): return self.layers(x)
+class AestheticScorer:
+    """
+    Computes aesthetic scores for images using HuggingFace AestheticsPredictorV1.
+    Logs results and handles errors gracefully.
+    """
 
-# --- INITIALIZE MODELS ---
-# 1. InsightFace (For Face Quality)
-app = FaceAnalysis(name='buffalo_l', allowed_modules=['detection'])
-app.prepare(ctx_id=0 if torch.cuda.is_available() else -1, det_size=(640, 640))
+    def __init__(self, config_path: str = "config/config.yaml"):
+        self.logger = get_logger(self.__class__.__name__)
 
-# 2. CLIP + Aesthetic (For Engagement/Vibe)
-clip_model, clip_preprocess = clip.load("ViT-L/14", device=DEVICE)
-aesthetic_net = AestheticMLP(768).to(DEVICE)
-aesthetic_net.load_state_dict(torch.load(WEIGHTS_PATH, map_location=DEVICE))
-aesthetic_net.eval()
+        try:
+            # --- Load config ---
+            self.config = load_config(config_path)
+            self.device = getattr(self.config.model, "device", None) or (
+                "cuda" if torch.cuda.is_available() else "cpu"
+            )
+            self.photo_dir = Path(self.config.paths.photo_dir)
 
-# --- SCORING LOGIC ---
-def get_scores(path: Path):
-    try:
-        pil_img = Image.open(path).convert("RGB")
-        
-        # A. Aesthetic Score (1-10)
-        img_input = clip_preprocess(pil_img).unsqueeze(0).to(DEVICE)
-        with torch.no_grad():
-            image_features = clip_model.encode_image(img_input)
-            image_features /= image_features.norm(dim=-1, keepdim=True)
-            vibe_score = aesthetic_net(image_features.float()).item()
+            # Optional: model id override from config
+            self.model_id = getattr(
+                self.config.model,
+                "aesthetic_model_id",
+                "shunk031/aesthetics-predictor-v1-vit-large-patch14"
+            )
 
-        # B. Face Score (0-1)
-        img_np = np.array(pil_img)
-        faces = app.get(img_np)
-        face_conf = max([f.det_score for f in faces]) if faces else 0.0
+            # --- Initialize models ---
+            self._init_model()
 
-        # C. Combined Engagement Score
-        # We weight the 'Vibe' heavily but reward photos with clear faces
-        final_score = (vibe_score * 0.7) + (face_conf * 3.0) 
-        
-        return final_score, vibe_score, face_conf
-    except Exception as e:
-        print(f"Error processing {path.name}: {e}")
-        return 0, 0, 0
+        except Exception as e:
+            self.logger.error(f"Failed to initialize AestheticScorer: {e}")
+            raise
 
-def process():
-    results = []
-    for file in PHOTO_DIR.glob("*"):
-        if file.suffix.lower() in [".jpg", ".jpeg", ".heic"]:
-            score, vibe, face = get_scores(file)
-            results.append((file.name, score, vibe, face))
-            print(f"Processed {file.name}: {score:.2f}")
+    # --- INIT MODEL ---
+    def _init_model(self):
+        try:
+            self.logger.info(f"Loading aesthetic model: {self.model_id}")
 
-    # Sort by Final Engagement Score
-    results.sort(key=lambda x: x[1], reverse=True)
+            # HuggingFace CLIP-based aesthetic predictor
+            self.predictor = AestheticsPredictorV1.from_pretrained(self.model_id).to(self.device)
+            self.processor = CLIPProcessor.from_pretrained(self.model_id)
+            self.predictor.eval()
 
-    print("\n--- TOP ENGAGING PHOTOS ---")
-    print(f"{'Filename':<20} | {'Total':<8} | {'Vibe':<8} | {'Face':<8}")
-    for name, total, v, f in results[:10]:
-        print(f"{name[:20]:<20} | {total:<8.2f} | {v:<8.2f} | {f:<8.2f}")
+            self.logger.info("Aesthetic model initialized successfully.")
 
-if __name__ == "__main__":
-    process()
+        except Exception as e:
+            self.logger.error(f"Error initializing aesthetic model: {e}")
+            raise
+
+    # --- CORE SCORING LOGIC ---
+    def compute_score(self, image: Image.Image):
+        try:
+            # Optional: resize large images for efficiency
+            image = image.resize((1024, 1024)) if max(image.size) > 1024 else image
+
+            inputs = self.processor(images=image, return_tensors="pt").to(self.device)
+            with torch.no_grad():
+                outputs = self.predictor(**inputs)
+                score = outputs.logits.item()  # scalar score
+
+            return score
+
+        except Exception as e:
+            self.logger.error(f"Error computing aesthetic score: {e}")
+            return None
+
+    # --- SCORE A SINGLE IMAGE PATH ---
+    def score_image(self, path: Path):
+        try:
+            image = load_and_resize_image(path, max_dim=1024)
+            if image is None:
+                return None
+
+            score = self.compute_score(image)
+            if score is not None:
+                self.logger.info(f"{path.name} -> aesthetic: {score:.4f}")
+
+            return score
+
+        except Exception as e:
+            self.logger.error(f"Error scoring image {path.name}: {e}")
+            return None
+
+    # --- SCORE A CLUSTER OF IMAGES ---
+    def score_cluster(self, cluster: list):
+        """
+        cluster: list of Path objects or image filenames
+        Returns a dict with 'image', 'aesthetic_score' for each image
+        """
+        cluster_scores = []
+        for item in cluster:
+            path = Path(item) if isinstance(item, str) else item
+            score = self.score_image(path)
+            cluster_scores.append({
+                "image": path.name,
+                "aesthetic_score": score
+            })
+        return cluster_scores
+
+    # --- SCORE ALL IMAGES IN PHOTO DIR (optional) ---
+    def run(self):
+        try:
+            files = [f for f in self.photo_dir.iterdir() if f.suffix.lower() in [".jpg", ".jpeg", ".heic"]]
+            if not files:
+                self.logger.warning("No images found in photo_dir")
+                return []
+
+            results = []
+            for f in files:
+                score = self.score_image(f)
+                if score is not None:
+                    results.append({"image": f.name, "aesthetic_score": score})
+
+            results.sort(key=lambda x: x["aesthetic_score"], reverse=True)
+            return results
+
+        except Exception as e:
+            self.logger.error(f"Unexpected error during run: {e}")
+            return []

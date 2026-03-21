@@ -1,12 +1,31 @@
+# config/config.yaml
+
 paths:
   photo_dir: data/photos
+  saliency_output_dir: data/saliency
+  logs_dir: logs
+  output_dir: data/cluster_scores.csv
+
+model:
+  device: "cuda"  # or "cpu"
+  clip_model_name: "ViT-L/14"
+  aesthetic_weights: "models/aesthetic.pth"
 
 clustering:
   similarity_threshold: 0.85
+  neighbors: 5
+  min_cluster_size: 1
+
+saliency:
+  input_size: 224  # size used for DeepGaze model
 
 scoring:
   weights:
     aesthetic: 0.5
-    saliency: 0.2
+    saliency: 0.3
     confidence: 0.2
-    sharpness: 0.1
+    sharness: 0.0
+
+  enable_aesthetic: true
+  enable_saliency: true
+  enable_confidence: true

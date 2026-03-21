@@ -145,6 +145,7 @@ class PhotoClusterer:
                 self.logger.info(f"\nCluster {cid}")
                 for img in group:
                     self.logger.info(f"   {img}")
+            return clusters
 
         except Exception as e:
             self.logger.error(f"Unexpected error during run: {e}")
